@@ -279,6 +279,24 @@ static void registry_global_remove(void *data, struct wl_registry *registry,
             output_info_t *to_free = *curr;
             *curr = to_free->next;  /* Unlink from list */
 
+            /* Tear down the monitor instance bound to this output BEFORE
+             * destroying the wl_output proxy. Without this the per-monitor
+             * wl_surface, zwlr_layer_surface_v1, wl_egl_window, EGLSurface,
+             * wp_viewport and wp_fractional_scale_v1 stay live, pointing
+             * at server-side objects that the compositor has already torn
+             * down. The single-threaded event loop then stalls on the
+             * dead surface chain on the next render/IPC tick — IPC
+             * commands and workspace events both freeze (#89). */
+            if (wl_data->ctx && wl_data->ctx->monitors && to_free->output) {
+                monitor_instance_t *mon = monitor_list_find_by_output(
+                    wl_data->ctx->monitors, to_free->output);
+                if (mon) {
+                    LOG_INFO("Removing monitor %s after output unplug", mon->name);
+                    monitor_list_remove(wl_data->ctx->monitors, mon);
+                    monitor_instance_destroy(mon);
+                }
+            }
+
             /* Clean up Wayland objects */
             if (to_free->output) {
                 wl_output_destroy(to_free->output);
@@ -366,8 +384,32 @@ static void layer_surface_configure(void *data,
 static void layer_surface_closed(void *data,
                                 struct zwlr_layer_surface_v1 *layer_surface) {
     wayland_data_t *wl_data = (wayland_data_t *)data;
+    if (!wl_data) return;
+
+    /* Per-monitor layer-surface close: tear down just that monitor.
+     * Compositors send `closed` for an individual layer-surface (e.g.
+     * when its bound output goes away or the configurer rejects it);
+     * killing the whole daemon over a single dead surface is wrong
+     * once we're in multi-surface territory. Whole-daemon teardown
+     * only happens if no monitor instance owns this surface — i.e.
+     * the legacy single-surface fallback. */
+    if (wl_data->ctx && wl_data->ctx->monitors) {
+        monitor_instance_t *mon = wl_data->ctx->monitors->head;
+        while (mon) {
+            if (mon->layer_surface == layer_surface) {
+                LOG_INFO("Layer surface closed for monitor %s; tearing down",
+                         mon->name);
+                monitor_list_remove(wl_data->ctx->monitors, mon);
+                monitor_instance_destroy(mon);
+                return;
+            }
+            mon = mon->next;
+        }
+    }
+
+    /* No monitor owns this surface — must be the legacy single surface. */
+    LOG_INFO("Legacy layer surface closed; exiting");
     wl_data->running = false;
-    (void)layer_surface;
 }
 
 static const struct zwlr_layer_surface_v1_listener layer_surface_listener = {
